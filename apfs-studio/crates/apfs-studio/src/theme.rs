@@ -15,6 +15,7 @@ pub struct Palette {
     pub weak: Color32,
     pub accent: Color32,
     pub accent_soft: Color32,
+    pub on_accent: Color32,
     pub danger: Color32,
     pub success: Color32,
     pub warning: Color32,
@@ -23,34 +24,36 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    bg: Color32::from_rgb(0x0f, 0x11, 0x15),
-    panel: Color32::from_rgb(0x15, 0x18, 0x1e),
-    sidebar: Color32::from_rgb(0x11, 0x14, 0x19),
-    card: Color32::from_rgb(0x1b, 0x1f, 0x27),
-    hover: Color32::from_rgb(0x24, 0x29, 0x33),
-    border: Color32::from_rgb(0x2a, 0x2f, 0x39),
+    bg: Color32::from_rgb(0x10, 0x15, 0x1e),
+    panel: Color32::from_rgb(0x16, 0x1d, 0x29),
+    sidebar: Color32::from_rgb(0x13, 0x1a, 0x25),
+    card: Color32::from_rgb(0x1b, 0x25, 0x33),
+    hover: Color32::from_rgb(0x27, 0x34, 0x45),
+    border: Color32::from_rgb(0x31, 0x3e, 0x50),
     text: Color32::from_rgb(0xe6, 0xe8, 0xeb),
-    weak: Color32::from_rgb(0x95, 0x9e, 0xab),
-    accent: Color32::from_rgb(0x4f, 0x8c, 0xff),
-    accent_soft: Color32::from_rgb(0x1f, 0x33, 0x58),
+    weak: Color32::from_rgb(0xa4, 0xb2, 0xc5),
+    accent: Color32::from_rgb(0x65, 0xd5, 0xc2),
+    accent_soft: Color32::from_rgb(0x20, 0x43, 0x46),
+    on_accent: Color32::from_rgb(0x10, 0x24, 0x25),
     danger: Color32::from_rgb(0xef, 0x53, 0x50),
     success: Color32::from_rgb(0x34, 0xc7, 0x59),
     warning: Color32::from_rgb(0xf5, 0xa5, 0x24),
-    folder: Color32::from_rgb(0x5a, 0xa9, 0xff),
+    folder: Color32::from_rgb(0x70, 0xb9, 0xe4),
     dark: true,
 };
 
 pub const LIGHT: Palette = Palette {
-    bg: Color32::from_rgb(0xf5, 0xf6, 0xf8),
+    bg: Color32::from_rgb(0xf2, 0xf5, 0xf9),
     panel: Color32::from_rgb(0xff, 0xff, 0xff),
-    sidebar: Color32::from_rgb(0xee, 0xf0, 0xf4),
+    sidebar: Color32::from_rgb(0xe8, 0xef, 0xf5),
     card: Color32::from_rgb(0xff, 0xff, 0xff),
     hover: Color32::from_rgb(0xe8, 0xec, 0xf2),
     border: Color32::from_rgb(0xdf, 0xe3, 0xe9),
     text: Color32::from_rgb(0x15, 0x19, 0x22),
     weak: Color32::from_rgb(0x66, 0x6f, 0x7d),
-    accent: Color32::from_rgb(0x25, 0x63, 0xeb),
-    accent_soft: Color32::from_rgb(0xdb, 0xe7, 0xff),
+    accent: Color32::from_rgb(0x0b, 0x6b, 0x63),
+    accent_soft: Color32::from_rgb(0xd5, 0xef, 0xeb),
+    on_accent: Color32::WHITE,
     danger: Color32::from_rgb(0xdc, 0x26, 0x26),
     success: Color32::from_rgb(0x16, 0xa3, 0x4a),
     warning: Color32::from_rgb(0xd9, 0x77, 0x06),
@@ -65,6 +68,8 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     v.extreme_bg_color = if p.dark { Color32::from_rgb(0x0c, 0x0e, 0x12) } else { Color32::WHITE };
     v.faint_bg_color = if p.dark { Color32::from_rgb(0x18, 0x1c, 0x23) } else { Color32::from_rgb(0xf8, 0xf9, 0xfb) };
     v.code_bg_color = p.hover;
+    v.warn_fg_color = p.warning;
+    v.error_fg_color = p.danger;
     v.override_text_color = Some(p.text);
     v.hyperlink_color = p.accent;
     v.window_stroke = Stroke::new(1.0_f32, p.border);
@@ -73,7 +78,7 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     v.window_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(if p.dark { 140 } else { 50 }) };
     v.popup_shadow = Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if p.dark { 120 } else { 40 }) };
     v.selection.bg_fill = p.accent_soft;
-    v.selection.stroke = Stroke::new(1.0_f32, p.accent);
+    v.selection.stroke = Stroke::new(1.0_f32, p.text);
     let r = CornerRadius::same(7);
     v.widgets.noninteractive.bg_fill = p.panel;
     v.widgets.noninteractive.weak_bg_fill = p.panel;
@@ -272,9 +277,9 @@ pub fn icon(ui: &mut egui::Ui, icon: Icon, size: f32, p: &Palette) -> egui::Resp
 /// The application logo (also used to build the window icon).
 pub fn paint_logo(painter: &egui::Painter, rect: Rect) {
     let rr = CornerRadius::same((rect.width() * 0.24) as u8);
-    painter.rect_filled(rect, rr, Color32::from_rgb(0x25, 0x63, 0xeb));
+    painter.rect_filled(rect, rr, Color32::from_rgb(0x0b, 0x6b, 0x63));
     let inner = rect.shrink(rect.width() * 0.2);
-    painter.rect_filled(Rect::from_min_max(inner.min, Pos2::new(inner.max.x, inner.center().y - inner.height() * 0.06)), CornerRadius::same((rect.width() * 0.08) as u8), Color32::from_rgb(0x93, 0xc5, 0xfd));
+    painter.rect_filled(Rect::from_min_max(inner.min, Pos2::new(inner.max.x, inner.center().y - inner.height() * 0.06)), CornerRadius::same((rect.width() * 0.08) as u8), Color32::from_rgb(0xa1, 0xe8, 0xdb));
     painter.rect_filled(Rect::from_min_max(Pos2::new(inner.min.x, inner.center().y + inner.height() * 0.06), inner.max), CornerRadius::same((rect.width() * 0.08) as u8), Color32::WHITE);
 }
 
@@ -294,11 +299,11 @@ pub fn window_icon() -> egui::IconData {
             if !inside {
                 continue;
             }
-            let (mut r, mut g, mut b) = (0x25u8, 0x63u8, 0xebu8);
+            let (mut r, mut g, mut b) = (0x0bu8, 0x6bu8, 0x63u8);
             let m = 13usize;
             if x >= m && x < n - m {
                 if y >= m && y < n / 2 - 2 {
-                    (r, g, b) = (0x93, 0xc5, 0xfd);
+                    (r, g, b) = (0xa1, 0xe8, 0xdb);
                 } else if y >= n / 2 + 2 && y < n - m {
                     (r, g, b) = (0xff, 0xff, 0xff);
                 }

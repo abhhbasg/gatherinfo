@@ -80,7 +80,7 @@ pub struct App {
     anchor: Option<usize>,
     sort: (SortCol, bool),
     filter: String,
-    details: Option<DetailInfo>,
+    details: Option<Result<DetailInfo, String>>,
     show_details: bool,
     busy: bool,
     progress: Option<ProgressInfo>,
@@ -157,6 +157,12 @@ impl App {
     /// Writable = container opened RW and volume has no blocker.
     fn can_write(&self) -> Result<(), String> {
         let Some(nav) = &self.nav else { return Err("未选择卷".into()) };
+        if self.loading {
+            return Err("正在读取文件夹".into());
+        }
+        if self.list_err.is_some() {
+            return Err("当前文件夹无法读取".into());
+        }
         let c = self.container_info(nav.vref.src, nav.vref.ctr).ok_or("容器不可用")?;
         if !c.writable {
             return Err("容器为只读模式（在左侧栏点击“启用写入”）".into());
@@ -182,6 +188,9 @@ impl App {
             }
         }
         self.nav = Some(nav);
+        self.entries.clear();
+        self.view.clear();
+        self.list_err = None;
         self.selected.clear();
         self.anchor = None;
         self.details = None;
@@ -251,6 +260,7 @@ impl App {
             }
         });
         self.view = v;
+        self.anchor = None;
     }
 
     fn selected_entries(&self) -> Vec<&EntryInfo> {
@@ -258,12 +268,11 @@ impl App {
     }
 
     fn request_details(&mut self) {
+        self.details = None;
         if self.selected.len() == 1 {
             if let (Some(nav), Some(&ino)) = (&self.nav, self.selected.iter().next()) {
                 self.send(Cmd::Details { vref: nav.vref, ino });
             }
-        } else {
-            self.details = None;
         }
     }
 
@@ -274,12 +283,22 @@ impl App {
             match ev {
                 Event::Sources(s) => {
                     self.sources = s;
+                    let live = |nav: &Nav| {
+                        self.sources.iter().find(|s| s.id == nav.vref.src)
+                            .and_then(|s| s.containers.iter().find(|c| c.index == nav.vref.ctr))
+                            .is_some_and(|c| c.volumes.iter().any(|v| v.index == nav.vref.vol))
+                    };
+                    self.back.retain(&live);
+                    self.fwd.retain(&live);
                     // Drop navigation to sources that disappeared.
                     if let Some(nav) = &self.nav {
                         if self.volume_info(nav.vref).is_none() {
                             self.nav = None;
                             self.entries.clear();
                             self.view.clear();
+                            self.selected.clear();
+                            self.anchor = None;
+                            self.details = None;
                         }
                     }
                     if self.nav.is_none() {
@@ -306,19 +325,20 @@ impl App {
                         }
                         Err(e) => {
                             self.entries.clear();
+                            self.selected.clear();
+                            self.details = None;
                             self.list_err = Some(e);
                         }
                     }
                     self.rebuild_view();
                 }
-                Event::Details(r) => match r {
-                    Ok(d) => {
-                        if self.selected.len() == 1 && self.selected.contains(&d.ino) {
-                            self.details = Some(d);
-                        }
+                Event::Details { vref, ino, result } => {
+                    if self.nav.as_ref().is_some_and(|nav| nav.vref == vref)
+                        && self.selected.len() == 1 && self.selected.contains(&ino)
+                    {
+                        self.details = Some(result);
                     }
-                    Err(e) => self.toast("读取属性失败", e, ToastKind::Error),
-                },
+                }
                 Event::Progress(p) => self.progress = Some(p),
                 Event::Busy(b) => {
                     self.busy = b;
@@ -364,6 +384,9 @@ impl App {
     }
 
     fn act_export(&mut self) {
+        if self.loading || self.list_err.is_some() {
+            return;
+        }
         let Some(nav) = &self.nav else { return };
         let items: Vec<(u64, String)> = self.selected_entries().iter().map(|e| (e.ino, e.name.clone())).collect();
         let items = if items.is_empty() {
@@ -440,12 +463,11 @@ impl App {
                     theme::paint_logo(ui.painter(), r);
                     ui.add_space(4.0);
                     ui.label(RichText::new("APFS Studio").size(17.0).strong());
-                    ui.label(RichText::new("在 Windows 上读写 Mac 磁盘").size(12.5).color(p.weak));
                     ui.add_space(16.0);
-                    if primary_button(ui, &p, "+  打开镜像").on_hover_text("打开 .img / .dmg（原始格式）等磁盘镜像").clicked() {
+                    if primary_button(ui, &p, "打开镜像").on_hover_text("打开 .img / .dmg（原始格式）等磁盘镜像").clicked() {
                         self.act_open_image();
                     }
-                    if ghost_button(ui, &p, "⟳  扫描磁盘").on_hover_text("查找连接到电脑的 APFS 磁盘（需要管理员权限）").clicked() {
+                    if ghost_button(ui, &p, "扫描磁盘").on_hover_text("查找连接到电脑的 APFS 磁盘（需要管理员权限）").clicked() {
                         self.act_scan();
                     }
                     #[cfg(not(windows))]
@@ -456,13 +478,13 @@ impl App {
                         if ghost_button(ui, &p, "关于").clicked() {
                             self.dialog = Some(Dialog::About);
                         }
-                        let t = if p.dark { "☀  浅色" } else { "🌙  深色" };
+                        let t = if p.dark { "浅色" } else { "深色" };
                         if ghost_button(ui, &p, t).clicked() {
                             self.pal = if p.dark { theme::LIGHT } else { theme::DARK };
                             theme::apply(ctx, &self.pal);
                         }
                         #[cfg(windows)]
-                        if !crate::platform::is_elevated() && ghost_button(ui, &p, "🛡  以管理员身份重启").on_hover_text("访问物理磁盘需要管理员权限").clicked() {
+                        if !crate::platform::is_elevated() && ghost_button(ui, &p, "以管理员身份重启").on_hover_text("访问物理磁盘需要管理员权限").clicked() {
                             crate::platform::relaunch_elevated();
                         }
                     });
@@ -474,11 +496,14 @@ impl App {
         let p = self.pal;
         egui::SidePanel::left("sidebar")
             .resizable(true)
-            .default_width(290.0)
-            .width_range(230.0..=460.0)
+            .default_width(248.0)
+            .width_range(208.0..=(ctx.screen_rect().width() * 0.29).clamp(208.0, 460.0))
             .frame(egui::Frame::new().fill(p.sidebar).inner_margin(egui::Margin::symmetric(12, 12)).stroke(Stroke::new(1.0_f32, p.border)))
             .show(ctx, |ui| {
-                ui.label(RichText::new("位置").size(12.0).color(p.weak).strong());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("磁盘与镜像").size(15.0).strong());
+                    badge(ui, &p, &self.sources.len().to_string(), p.weak);
+                });
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if self.sources.is_empty() {
@@ -498,27 +523,31 @@ impl App {
         let p = self.pal;
         egui::Frame::new().fill(p.card).corner_radius(CornerRadius::same(10)).stroke(Stroke::new(1.0_f32, p.border)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                theme::icon(ui, Icon::Disk, 20.0, &p);
-                ui.vertical(|ui| {
-                    ui.add(egui::Label::new(RichText::new(&s.label).strong()).truncate()).on_hover_text(&s.path);
-                    ui.label(RichText::new(format!("{} · {}", if s.is_disk { "物理磁盘" } else { "镜像文件" }, fmt::size(s.size))).size(12.0).color(p.weak));
-                });
-                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("×").size(12.0)).frame(false)).on_hover_text("关闭").clicked() {
-                        self.send(Cmd::Close(s.id));
-                    }
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 42.0), Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(egui::Button::new("×").frame(false)).on_hover_text("关闭").clicked() {
+                    self.send(Cmd::Close(s.id));
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    theme::icon(ui, Icon::Disk, 20.0, &p);
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&s.label).strong()).truncate())
+                            .on_hover_text(&s.path);
+                        let kind = if s.is_disk { "物理磁盘" } else { "镜像文件" };
+                        ui.label(RichText::new(format!("{kind} · {}", fmt::size(s.size))).size(12.0).color(p.weak));
+                    });
                 });
             });
             for c in &s.containers {
                 ui.add_space(6.0);
                 ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("容器 · {}", c.label)).size(12.0).color(p.weak));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if c.error.is_none() {
-                            badge(ui, &p, if c.writable { "读写" } else { "只读" }, if c.writable { p.success } else { p.weak });
-                        }
+                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 24.0), Layout::right_to_left(Align::Center), |ui| {
+                    if c.error.is_none() {
+                        let (mode, color) = if c.writable { ("读写", p.success) } else { ("只读", p.weak) };
+                        badge(ui, &p, mode, color);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let label = RichText::new(format!("容器 · {}", c.label)).size(12.0).color(p.weak);
+                        ui.add(egui::Label::new(label).truncate()).on_hover_text(&c.label);
                     });
                 });
                 if let Some(e) = &c.error {
@@ -532,7 +561,7 @@ impl App {
                     ui.label(RichText::new(format!("已用 {} / {}，可用 {}", fmt::size(used), fmt::size(c.total), fmt::size(c.free))).size(11.5).color(p.weak));
                 }
                 for w in &c.warnings {
-                    ui.label(RichText::new(format!("⚠ {w}")).size(11.5).color(p.warning));
+                    ui.label(RichText::new(w).size(11.5).color(p.warning));
                 }
                 for v in &c.volumes {
                     let vref = VolRef { src: s.id, ctr: c.index, vol: v.index };
@@ -562,10 +591,10 @@ impl App {
                         if small_button(ui, &p, "切换为只读").clicked() {
                             self.send(Cmd::SetWritable { src: s.id, ctr: c.index, writable: false, verify: false });
                         }
-                    } else if small_button(ui, &p, "✏ 启用写入").clicked() {
+                    } else if small_button(ui, &p, "启用写入").clicked() {
                         self.act_enable_write(s.id, c.index);
                     }
-                    if small_button(ui, &p, "✔ 检查").on_hover_text("完整校验容器的一致性（只读）").clicked() {
+                    if small_button(ui, &p, "检查容器").on_hover_text("完整校验容器的一致性（只读）").clicked() {
                         self.last_check_target = Some((s.id, c.index));
                         self.send(Cmd::Check { src: s.id, ctr: c.index });
                     }
@@ -584,10 +613,17 @@ impl App {
                     if let Some(nav) = &self.nav {
                         let n = self.view.len();
                         let sel = self.selected.len();
-                        let mut t = format!("{n} 项");
+                        let mut t = if self.filter.is_empty() {
+                            format!("{n} 项")
+                        } else {
+                            format!("匹配 {n} / {} 项", self.entries.len())
+                        };
                         if sel > 0 {
                             let bytes: u64 = self.selected_entries().iter().map(|e| e.size).sum();
                             t += &format!("，已选择 {sel} 项（{}）", fmt::size(bytes));
+                        }
+                        if self.loading {
+                            ui.spinner();
                         }
                         ui.label(RichText::new(t).size(12.0).color(p.weak));
                         if let Some(c) = self.container_info(nav.vref.src, nav.vref.ctr) {
@@ -616,7 +652,7 @@ impl App {
         egui::SidePanel::right("details")
             .resizable(true)
             .default_width(270.0)
-            .width_range(220.0..=480.0)
+            .width_range(220.0..=(ctx.screen_rect().width() * 0.32).clamp(220.0, 480.0))
             .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(14)).stroke(Stroke::new(1.0_f32, p.border)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -658,7 +694,7 @@ impl App {
                 });
                 ui.add_space(10.0);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    if let Some(d) = self.details.clone().filter(|d| d.ino == e.ino) {
+                    if let Some(Ok(d)) = &self.details {
                         egui::Grid::new("props").striped(false).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                             for (k, v) in &d.props {
                                 ui.label(RichText::new(k).color(p.weak).size(12.5));
@@ -678,6 +714,9 @@ impl App {
                                 });
                             }
                         }
+                    } else if let Some(Err(error)) = &self.details {
+                        ui.colored_label(p.danger, "读取属性失败");
+                        ui.label(error);
                     } else {
                         ui.spinner();
                     }
@@ -688,6 +727,11 @@ impl App {
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let p = self.pal;
         let Some(nav) = self.nav.clone() else { return };
+        let volume = self.volume_info(nav.vref).map(|v| disp(&v.name)).unwrap_or_default();
+        let folder = nav.stack.last().filter(|_| nav.stack.len() > 1)
+            .map_or_else(|| volume.clone(), |(name, _)| disp(name));
+        ui.add(egui::Label::new(RichText::new(folder).size(24.0).strong()).truncate());
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             if icon_button(ui, &p, "←", !self.back.is_empty(), "后退").clicked() {
                 if let Some(b) = self.back.pop() {
@@ -711,34 +755,48 @@ impl App {
             if icon_button(ui, &p, "⟳", true, "刷新 (F5)").clicked() {
                 self.refresh();
             }
-            ui.add_space(6.0);
-            // Breadcrumb.
-            let vol_name = self.volume_info(nav.vref).map(|v| v.name.clone()).unwrap_or_default();
-            egui::Frame::new().fill(p.card).corner_radius(CornerRadius::same(8)).stroke(Stroke::new(1.0_f32, p.border)).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
-                ui.set_width((ui.available_width() - 250.0).max(200.0));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    theme::icon(ui, Icon::Volume, 16.0, &p);
-                    let n = nav.stack.len();
-                    for (i, (name, _)) in nav.stack.iter().enumerate() {
-                        let label = if i == 0 { vol_name.clone() } else { disp(name) };
-                        let last = i + 1 == n;
-                        let txt = RichText::new(label).color(if last { p.text } else { p.weak });
-                        if ui.add(egui::Button::new(if last { txt.strong() } else { txt }).frame(false)).clicked() && !last {
-                            let mut nn = nav.clone();
-                            nn.stack.truncate(i + 1);
-                            self.navigate(nn, true);
+            ui.separator();
+            ui.menu_button("位置…", |ui| {
+                for (i, (name, _)) in nav.stack.iter().enumerate() {
+                    let label = if i == 0 { volume.clone() } else { disp(name) };
+                    if ui.button(label).clicked() {
+                        if i + 1 < nav.stack.len() {
+                            let mut ancestor = nav.clone();
+                            ancestor.stack.truncate(i + 1);
+                            self.navigate(ancestor, true);
                         }
-                        if !last {
-                            ui.label(RichText::new("›").color(p.weak));
-                        }
+                        ui.close_menu();
                     }
-                });
+                }
             });
+            let path = format!("{volume}{}", nav.path());
+            ui.add(egui::Label::new(RichText::new(&path).color(p.weak)).truncate())
+                .on_hover_text(&path);
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let search = ui.add(egui::TextEdit::singleline(&mut self.filter)
+                .id(egui::Id::new("folder_filter"))
+                .hint_text("筛选当前文件夹 (Ctrl+F)")
+                .margin(egui::Margin::symmetric(8, 6))
+                .desired_width((ui.available_width() * 0.55).clamp(120.0, 320.0)));
+            let cleared = ui.add_enabled(!self.filter.is_empty(), egui::Button::new("清除")).clicked();
+            if cleared {
+                self.filter.clear();
+                search.request_focus();
+            }
+            if search.changed() || cleared {
+                self.rebuild_view();
+                if !self.selected.is_empty() {
+                    let visible: BTreeSet<_> = self.view.iter().map(|&i| self.entries[i].ino).collect();
+                    self.selected.retain(|ino| visible.contains(ino));
+                    self.request_details();
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("🔍  筛选当前文件夹").desired_width(220.0));
-                if r.changed() {
-                    self.rebuild_view();
+                let details = egui::Button::new("详情").selected(self.show_details).corner_radius(CornerRadius::same(7));
+                if ui.add(details).on_hover_text("显示或隐藏详细信息").clicked() {
+                    self.show_details = !self.show_details;
                 }
             });
         });
@@ -746,36 +804,31 @@ impl App {
         // Action bar.
         let writable = self.can_write();
         let has_sel = !self.selected.is_empty();
-        ui.horizontal(|ui| {
-            if action_button(ui, &p, "⬇  导出", true, if has_sel { "将所选项目复制到这台电脑" } else { "将当前文件夹复制到这台电脑" }).clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if action_button(ui, &p, "导出", !self.loading && self.list_err.is_none(), if has_sel { "将所选项目复制到这台电脑" } else { "将当前文件夹复制到这台电脑" }).clicked() {
                 self.act_export();
             }
             let wtip = writable.as_ref().err().cloned();
             let tip = |ok: &str| wtip.clone().unwrap_or_else(|| ok.to_string());
-            if action_button(ui, &p, "⬆  导入文件", writable.is_ok(), &tip("将电脑上的文件复制到当前文件夹")).clicked() {
+            if action_button(ui, &p, "导入文件", writable.is_ok(), &tip("将电脑上的文件复制到当前文件夹")).clicked() {
                 if let Some(f) = rfd::FileDialog::new().set_title("选择要导入的文件").pick_files() {
                     self.act_import(f);
                 }
             }
-            if action_button(ui, &p, "⬆  导入文件夹", writable.is_ok(), &tip("将整个文件夹复制到当前文件夹")).clicked() {
+            if action_button(ui, &p, "导入文件夹", writable.is_ok(), &tip("将整个文件夹复制到当前文件夹")).clicked() {
                 if let Some(f) = rfd::FileDialog::new().set_title("选择要导入的文件夹").pick_folders() {
                     self.act_import(f);
                 }
             }
-            if action_button(ui, &p, "+  新建文件夹", writable.is_ok(), &tip("在当前位置新建文件夹")).clicked() {
+            if action_button(ui, &p, "新建文件夹", writable.is_ok(), &tip("在当前位置新建文件夹")).clicked() {
                 self.act_new_folder();
             }
-            if action_button(ui, &p, "✏  重命名", writable.is_ok() && self.selected.len() == 1, &tip("重命名所选项目 (F2)")).clicked() {
+            if action_button(ui, &p, "重命名", writable.is_ok() && self.selected.len() == 1, &tip("重命名所选项目 (F2)")).clicked() {
                 self.act_rename();
             }
-            if action_button(ui, &p, "🗑  删除", writable.is_ok() && has_sel, &tip("删除所选项目 (Delete)")).clicked() {
+            if action_button(ui, &p, "删除", writable.is_ok() && has_sel, &tip("删除所选项目 (Delete)")).clicked() {
                 self.act_delete();
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(egui::Button::new(RichText::new("ℹ  详情").size(13.5)).selected(self.show_details).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 30.0))).on_hover_text("显示/隐藏详细信息面板").clicked() {
-                    self.show_details = !self.show_details;
-                }
-            });
         });
     }
 
@@ -799,13 +852,13 @@ impl App {
             }
             return;
         }
-        let row_h = 30.0;
+        let row_h = 36.0;
         let mut clicked: Option<(usize, egui::Modifiers)> = None;
         let mut double: Option<usize> = None;
-        let mut context: Option<usize> = None;
+        let mut context_menu = None;
         let mut sort_click: Option<SortCol> = None;
         let mods = ui.input(|i| i.modifiers);
-        let view = self.view.clone();
+        let view = &self.view;
         let sort = self.sort;
         let header = |ui: &mut egui::Ui, title: &str, col: SortCol, sc: &mut Option<SortCol>| {
             let arrow = if sort.0 == col { if sort.1 { "  ▲" } else { "  ▼" } } else { "" };
@@ -815,23 +868,36 @@ impl App {
             }
         };
         let avail = ui.available_width();
-        egui::Frame::new().fill(p.panel).show(ui, |ui| {
-            TableBuilder::new(ui)
+        let show_metadata = avail >= 470.0;
+        egui::Frame::new().fill(p.card).corner_radius(CornerRadius::same(10))
+            .stroke(Stroke::new(1.0_f32, p.border)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            let mut table = TableBuilder::new(ui)
                 .striped(true)
                 .resizable(true)
                 .sense(Sense::click())
                 .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::remainder().at_least(220.0).clip(true))
-                .column(Column::initial(96.0).at_least(70.0))
-                .column(Column::initial(150.0).at_least(110.0))
-                .column(Column::initial((avail * 0.14).clamp(90.0, 160.0)).at_least(80.0))
-                .header(26.0, |mut h| {
-                    h.col(|ui| header(ui, "名称", SortCol::Name, &mut sort_click));
+                .id_salt(show_metadata)
+                .column(Column::remainder().at_least(100.0).clip(true))
+                .column(Column::initial(80.0).at_least(64.0).clip(true));
+            if show_metadata {
+                table = table.column(Column::initial(140.0).at_least(120.0).clip(true))
+                    .column(Column::initial(92.0).at_least(64.0).clip(true));
+            }
+            table.header(32.0, |mut h| {
                     h.col(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| header(ui, "大小", SortCol::Size, &mut sort_click));
+                        ui.add_space(4.0);
+                        header(ui, "名称", SortCol::Name, &mut sort_click);
                     });
-                    h.col(|ui| header(ui, "修改日期", SortCol::Modified, &mut sort_click));
-                    h.col(|ui| header(ui, "类型", SortCol::Kind, &mut sort_click));
+                    h.col(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(4.0);
+                            header(ui, "大小", SortCol::Size, &mut sort_click);
+                        });
+                    });
+                    if show_metadata {
+                        h.col(|ui| header(ui, "修改日期", SortCol::Modified, &mut sort_click));
+                        h.col(|ui| header(ui, "类型", SortCol::Kind, &mut sort_click));
+                    }
                 })
                 .body(|body| {
                     body.rows(row_h, view.len(), |mut row| {
@@ -857,6 +923,7 @@ impl App {
                         });
                         row.col(|ui| {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(4.0);
                                 let s = match e.kind {
                                     Kind::Dir => format!("{} 项", e.children),
                                     Kind::File => fmt::size(e.size),
@@ -865,35 +932,27 @@ impl App {
                                 ui.add(egui::Label::new(RichText::new(s).color(p.weak).size(13.0)).selectable(false));
                             });
                         });
-                        row.col(|ui| {
-                            ui.add(egui::Label::new(RichText::new(fmt::datetime(e.mtime)).color(p.weak).size(13.0)).selectable(false));
-                        });
-                        row.col(|ui| {
-                            ui.add(egui::Label::new(RichText::new(kind_label(e)).color(p.weak).size(13.0)).selectable(false).truncate());
-                        });
+                        if show_metadata {
+                            row.col(|ui| {
+                                ui.add_space(4.0);
+                                ui.add(egui::Label::new(RichText::new(fmt::datetime(e.mtime)).color(p.weak).size(13.0)).selectable(false));
+                            });
+                            row.col(|ui| {
+                                ui.add(egui::Label::new(RichText::new(kind_label(e)).color(p.weak).size(13.0)).selectable(false).truncate());
+                            });
+                        }
                         let r = row.response();
                         if r.double_clicked() {
                             double = Some(vi);
                         } else if r.clicked() {
                             clicked = Some((vi, mods));
                         }
-                        if r.secondary_clicked() {
-                            context = Some(vi);
+                        if r.secondary_clicked() || (context_menu.is_none() && r.context_menu_opened()) {
+                            context_menu = Some((vi, r));
                         }
-                        r.context_menu(|ui| {
-                            self.row_menu(ui);
-                        });
                     });
                 });
         });
-        if let Some(c) = sort_click {
-            if self.sort.0 == c {
-                self.sort.1 = !self.sort.1;
-            } else {
-                self.sort = (c, true);
-            }
-            self.rebuild_view();
-        }
         if let Some((vi, m)) = clicked {
             let ino = self.entries[self.view[vi]].ino;
             if m.command || m.ctrl {
@@ -911,13 +970,15 @@ impl App {
             }
             self.request_details();
         }
-        if let Some(vi) = context {
+        if let Some((vi, response)) = context_menu {
             let ino = self.entries[self.view[vi]].ino;
-            if !self.selected.contains(&ino) {
+            if response.secondary_clicked() && !self.selected.contains(&ino) {
                 self.selected = [ino].into();
                 self.anchor = Some(vi);
                 self.request_details();
             }
+            response.context_menu(|ui| self.row_menu(ui));
+            return;
         }
         if let Some(vi) = double {
             let e = self.entries[self.view[vi]].clone();
@@ -925,8 +986,13 @@ impl App {
                 self.enter(&e);
             } else {
                 self.selected = [e.ino].into();
+                self.request_details();
                 self.act_export();
             }
+        }
+        if let Some(c) = sort_click {
+            self.sort = (c, self.sort.0 != c || !self.sort.1);
+            self.rebuild_view();
         }
     }
 
@@ -964,43 +1030,36 @@ impl App {
 
     fn welcome(&mut self, ui: &mut egui::Ui) {
         let p = self.pal;
-        ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() * 0.18).max(20.0));
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
-            theme::paint_logo(ui.painter(), r);
-            ui.add_space(14.0);
-            ui.label(RichText::new("欢迎使用 APFS Studio").size(26.0).strong());
-            ui.add_space(4.0);
-            ui.label(RichText::new("浏览、导出并写入 Mac 格式（APFS）的磁盘与镜像").size(15.0).color(p.weak));
-            ui.add_space(22.0);
-            ui.horizontal(|ui| {
-                let w = 460.0;
-                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                if primary_button(ui, &p, "+  打开磁盘镜像").clicked() {
-                    self.act_open_image();
-                }
-                ui.add_space(8.0);
-                if ghost_button(ui, &p, "⟳  扫描已连接的磁盘").clicked() {
-                    self.act_scan();
-                }
-            });
-            ui.add_space(26.0);
-            egui::Frame::new().fill(p.card).corner_radius(CornerRadius::same(12)).stroke(Stroke::new(1.0_f32, p.border)).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
-                ui.set_max_width(560.0);
-                for (t, d) in [
-                    ("安全优先", "默认只读打开；写入采用写时复制与检查点提交，断电也不会损坏原有数据。"),
-                    ("完整读取", "支持 zlib / LZVN / LZFSE 压缩文件、符号链接、扩展属性与快照浏览。"),
-                    ("直接写入", "导入文件与文件夹、新建、重命名、删除，可随时运行一致性检查。"),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("●").color(p.accent));
-                        ui.label(RichText::new(t).strong());
-                        ui.label(RichText::new(d).color(p.weak));
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space((ui.available_height() * 0.14).clamp(16.0, 96.0));
+            let width = ui.available_width().min(560.0);
+            ui.vertical_centered(|ui| {
+                egui::Frame::new().fill(p.card).corner_radius(CornerRadius::same(18))
+                    .stroke(Stroke::new(1.0_f32, p.border)).inner_margin(egui::Margin::same(28))
+                    .show(ui, |ui| {
+                        ui.set_width((width - 58.0).max(180.0));
+                        ui.vertical_centered(|ui| {
+                            let (icon, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
+                            ui.painter().rect_filled(icon, CornerRadius::same(13), p.accent_soft);
+                            theme::paint_icon(ui.painter(), icon.shrink(12.0), Icon::Disk, &p);
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("打开 APFS 磁盘").size(28.0).strong());
+                            ui.label(RichText::new("选择磁盘镜像，或扫描已连接的物理磁盘。").color(p.weak));
+                            ui.add_space(14.0);
+                            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                                if primary_button(ui, &p, "打开磁盘镜像").clicked() {
+                                    self.act_open_image();
+                                }
+                                if ghost_button(ui, &p, "扫描已连接的磁盘").clicked() {
+                                    self.act_scan();
+                                }
+                            });
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.label(RichText::new("也可拖入 .img 或原始 .dmg 镜像 · 默认只读打开").size(12.0).color(p.weak));
+                        });
                     });
-                }
             });
-            ui.add_space(14.0);
-            ui.label(RichText::new("提示：可以直接把 .img / .dmg 文件拖入窗口").size(12.5).color(p.weak));
         });
     }
 
@@ -1293,7 +1352,13 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() || ctx.wants_keyboard_input() {
+        if self.dialog.is_some() {
+            return;
+        }
+        if self.nav.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("folder_filter")));
+        }
+        if ctx.wants_keyboard_input() {
             return;
         }
         let (del, f2, back, f5, sel_all, enter) = ctx.input(|i| {
@@ -1320,6 +1385,7 @@ impl App {
         }
         if sel_all {
             self.selected = self.view.iter().map(|&i| self.entries[i].ino).collect();
+            self.request_details();
         }
         if enter && self.selected.len() == 1 {
             if let Some(e) = self.selected_entries().first().map(|e| (*e).clone()) {
@@ -1339,7 +1405,7 @@ impl eframe::App for App {
         self.sidebar(ctx);
         self.details_panel(ctx);
         let p = self.pal;
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(16, 12))).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(18, 16))).show(ctx, |ui| {
             if self.nav.is_none() {
                 self.welcome(ui);
                 return;
@@ -1362,7 +1428,7 @@ impl eframe::App for App {
 // ---------------------------------------------------------------------------
 
 fn primary_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).color(Color32::WHITE).strong()).fill(p.accent).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 32.0)))
+    ui.add(egui::Button::new(RichText::new(text).color(p.on_accent).strong()).fill(p.accent).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 32.0)))
 }
 
 fn ghost_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
@@ -1414,12 +1480,24 @@ fn volume_row(ui: &mut egui::Ui, p: &Palette, v: &VolumeInfo, active: bool) -> e
         Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    if active {
+        let marker = egui::Rect::from_min_size(rect.min + Vec2::new(0.0, 9.0), Vec2::new(3.0, 22.0));
+        ui.painter().rect_filled(marker, CornerRadius::same(2), p.accent);
+    }
     let icon_rect = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 10.0), Vec2::splat(20.0));
     theme::paint_icon(ui.painter(), icon_rect, if v.read_blocker.is_some() { Icon::Lock } else { Icon::Volume }, p);
     let x = icon_rect.right() + 10.0;
-    ui.painter().text(egui::pos2(x, rect.top() + 12.0), egui::Align2::LEFT_CENTER, &v.name, egui::FontId::proportional(14.0), if v.read_blocker.is_some() { p.weak } else { p.text });
+    let right = if v.write_blocker.is_some() && v.read_blocker.is_none() {
+        rect.right() - 50.0
+    } else {
+        rect.right() - 8.0
+    };
+    let text_painter = ui.painter().with_clip_rect(
+        egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(right, rect.bottom()))
+    );
+    text_painter.text(egui::pos2(x, rect.top() + 12.0), egui::Align2::LEFT_CENTER, &v.name, egui::FontId::proportional(14.0), if v.read_blocker.is_some() { p.weak } else { p.text });
     let sub = format!("{}{}", if v.role.is_empty() { String::new() } else { format!("{} · ", v.role) }, fmt::size(v.used));
-    ui.painter().text(egui::pos2(x, rect.top() + 28.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(11.5), p.weak);
+    text_painter.text(egui::pos2(x, rect.top() + 28.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(11.5), p.weak);
     if v.write_blocker.is_some() && v.read_blocker.is_none() {
         ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, "只读", egui::FontId::proportional(11.0), p.weak);
     }

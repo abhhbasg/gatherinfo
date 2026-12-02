@@ -110,7 +110,6 @@ pub struct EntryInfo {
 
 #[derive(Clone, Debug)]
 pub struct DetailInfo {
-    pub ino: u64,
     pub name: String,
     pub props: Vec<(String, String)>,
     pub xattrs: Vec<(String, u64)>,
@@ -127,7 +126,7 @@ pub struct ProgressInfo {
 pub enum Event {
     Sources(Vec<SourceInfo>),
     Listing { req: u64, vref: VolRef, ino: u64, result: Result<Vec<EntryInfo>, String> },
-    Details(Result<DetailInfo, String>),
+    Details { vref: VolRef, ino: u64, result: Result<DetailInfo, String> },
     Progress(ProgressInfo),
     Finished { title: String, result: Result<String, String>, refresh: Option<VolRef> },
     CheckDone { title: String, ok: bool, errors: Vec<String>, warnings: Vec<String>, summary: String },
@@ -271,7 +270,7 @@ impl Worker {
             }
             Cmd::Details { vref, ino } => {
                 let r = self.details(vref, ino).map_err(e2s);
-                self.send(Event::Details(r));
+                self.send(Event::Details { vref, ino, result: r });
             }
             Cmd::Export { vref, items, dest } => {
                 self.busy(true);
@@ -641,7 +640,7 @@ impl Worker {
             let l = x.len();
             (x.name, l)
         }).collect();
-        Ok(DetailInfo { ino, name: i.name().unwrap_or_default(), props, xattrs })
+        Ok(DetailInfo { name: i.name().unwrap_or_default(), props, xattrs })
     }
 
     // -------------------------------------------------------------------
