@@ -37,8 +37,8 @@ class PinyinTest {
 
     private fun idle() = ShadowLooper.idleMainLooper(2, TimeUnit.SECONDS)
 
-    private fun start(inputType: Int = InputType.TYPE_CLASS_TEXT) {
-        val info = EditorInfo().apply { this.inputType = inputType; packageName = "com.example" }
+    private fun start(inputType: Int = InputType.TYPE_CLASS_TEXT, options: Int = 0) {
+        val info = EditorInfo().apply { this.inputType = inputType; imeOptions = options; packageName = "com.example" }
         box = EditText(app)
         box.inputType = inputType
         ime.ic = box.onCreateInputConnection(EditorInfo().apply { this.inputType = inputType })
@@ -277,6 +277,41 @@ class PinyinTest {
         type("ni")
         ime.onText(Key(KeyType.CHAR, "h"), "H"); idle()
         assertEquals("niH", text)
+    }
+
+    @Test fun directFieldsUseEnglishWithoutReplacingChinese() {
+        for (variation in listOf(InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS, InputType.TYPE_TEXT_VARIATION_URI,
+            InputType.TYPE_TEXT_VARIATION_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) {
+            start(InputType.TYPE_CLASS_TEXT or variation)
+            assertEquals("en", ime.currentLayout().id)
+            assertEquals("zh", app.prefs.currentLanguage)
+            start()
+            assertEquals("zh", ime.currentLayout().id)
+        }
+        type("nihao ")
+        assertEquals("你好", text)
+    }
+
+    @Test fun asciiOnlyFieldRestoresShuangpinEvenWithoutEnglishEnabled() {
+        app.prefs.languages = listOf("zh-sp")
+        app.prefs.currentLanguage = "zh-sp"
+        start(options = EditorInfo.IME_FLAG_FORCE_ASCII)
+        assertEquals("en", ime.currentLayout().id)
+        start()
+        assertEquals("zh-sp", ime.currentLayout().id)
+    }
+
+    @Test fun returningFromEnglishClearsCapsLockAndIgnoresReplayedSubtype() {
+        ime.onFunction(Key(KeyType.LANGUAGE), false)
+        ime.onShiftLongPress()
+        assertEquals(2, ime.shiftState)
+        ime.onFunction(Key(KeyType.LANGUAGE), false)
+        assertEquals(0, ime.shiftState)
+        ime.replaySubtype("en-US")
+        start()
+        assertEquals("zh", ime.currentLayout().id)
+        type("nihao ")
+        assertEquals("你好", text)
     }
 
     @Test fun aPasswordIsTypedInLetters() {

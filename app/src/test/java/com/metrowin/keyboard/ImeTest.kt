@@ -25,6 +25,10 @@ import java.util.concurrent.TimeUnit
 
 /** An input method wired to a real text box instead of the system's input pipeline. */
 class TestIME : MetroWinIME() {
+    fun replaySubtype(tag: String) = onCurrentInputMethodSubtypeChanged(
+        android.view.inputmethod.InputMethodSubtype.InputMethodSubtypeBuilder()
+            .setLanguageTag(tag).setSubtypeMode("keyboard").build()
+    )
     var ic: InputConnection? = null
     var info: EditorInfo? = null
     override fun getCurrentInputConnection(): InputConnection? = ic

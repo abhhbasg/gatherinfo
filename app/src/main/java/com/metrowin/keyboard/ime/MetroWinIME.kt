@@ -118,6 +118,8 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
     private var shift = 0
     private var lastShiftTap = 0L
     private var field = Field.NONE
+    private var directInput = false
+    private var fieldLanguage: String? = null
     private var predictionOn = false
     private var learningOn = false
     private var inLauncher = false
@@ -246,6 +248,7 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
         super.onStartInput(attribute, restarting)
         composing.clear(); latest = null; lastCorrection = null; autoSpace = false; lastSwipe = null
         pinyinPicks.clear(); pinyinCandidates = emptyList(); pinyinLast = null
+        if (!restarting) fieldLanguage = null
         classify(attribute)
     }
 
@@ -255,7 +258,15 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
         AdaptiveColor.keyboardShown = true
         gifSearching = false; gifQuery.setLength(0)
         showPanel(Panel.NONE)
-        page = if (field == Field.NUMBER || field == Field.PHONE) Page.NUMBERS else Page.LETTERS
+        if (!restarting || (currentLayout().pinyin && shift != 0)) {
+            setShift(0)
+            lastShiftTap = 0L
+        }
+        // A numeric PIN retains password privacy while using the number pad.
+        page = when (info?.inputType?.and(InputType.TYPE_MASK_CLASS)) {
+            InputType.TYPE_CLASS_NUMBER, InputType.TYPE_CLASS_DATETIME, InputType.TYPE_CLASS_PHONE -> Page.NUMBERS
+            else -> Page.LETTERS
+        }
         applyAll()
         bar?.closeTools()
         refreshContext()
@@ -280,9 +291,11 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
 
     override fun onCurrentInputMethodSubtypeChanged(subtype: InputMethodSubtype?) {
         super.onCurrentInputMethodSubtypeChanged(subtype)
+        // Android may replay its default subtype when a view opens. Keep the user's keyboard choice.
+        if (directInput || prefs.currentLanguage in prefs.languages) return
         val tag = subtype?.languageTag?.takeIf { it.isNotBlank() } ?: return
         val layout = app.layouts.forLanguage(tag)
-        if (layout.id != prefs.currentLanguage && app.layouts.get(tag.substringBefore('-').lowercase()) != null) setLanguage(layout)
+        if (layout.id in prefs.languages && layout.locale.language == Locale.forLanguageTag(tag).language) setLanguage(layout)
     }
 
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int, candidatesStart: Int, candidatesEnd: Int) {
@@ -326,6 +339,9 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
             }
             else -> Field.NONE
         }
+        directInput = field == Field.PASSWORD || field == Field.EMAIL || field == Field.URI ||
+            (info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_FORCE_ASCII != 0
+        if (!directInput) fieldLanguage = null
         inLauncher = LauncherLink.isLauncher(info?.packageName)
         val noSuggestions = t and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0
         // In the launcher's search box a word is not a sentence: no completion, correction or learning there.
@@ -340,20 +356,28 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
         main.postDelayed({ refreshPending = false; if (root != null) applyAll() }, 40)
     }
 
-    private fun activeLayouts(): List<LanguageLayout> =
-        prefs.languages.mapNotNull { app.layouts.get(it) }.ifEmpty { listOf(app.layouts.forLanguage(Locale.getDefault().language)) }
+    private fun activeLayouts(): List<LanguageLayout> {
+        val enabled = prefs.languages.mapNotNull { app.layouts.get(it) }
+            .ifEmpty { listOf(app.layouts.forLanguage(Locale.getDefault().language)) }
+        if (!directInput || enabled.none { it.pinyin }) return enabled
+        // Direct fields should also show Latin punctuation and a matching language label.
+        return enabled.map { if (it.pinyin) app.layouts.fallback() else it }.distinctBy { it.id }
+    }
 
-    private fun currentLayout(): LanguageLayout {
+    internal fun currentLayout(): LanguageLayout {
         val active = activeLayouts()
-        val saved = prefs.currentLanguage
-        return active.firstOrNull { it.id == saved } ?: app.layouts.get(saved ?: "") ?: active.first()
+        val saved = fieldLanguage ?: prefs.currentLanguage
+        return active.firstOrNull { it.id == saved }
+            ?: active.firstOrNull { directInput && it.id == "en" }
+            ?: active.first()
     }
 
     private fun setLanguage(layout: LanguageLayout) {
         finishWord(autocorrect = false)
-        prefs.currentLanguage = layout.id
-        // Pinyin is typed in small letters: a capital would be a Latin letter, not the start of a syllable.
-        if (layout.pinyin && shift == 1) setShift(0)
+        pinyinLast = null; associations = emptyList(); lastSwipe = null; autoSpace = false
+        if (directInput) fieldLanguage = layout.id else prefs.currentLanguage = layout.id
+        // A locked Latin shift would turn every Pinyin keystroke into literal text.
+        if (layout.pinyin) { setShift(0); lastShiftTap = 0L }
         engine = null
         loadEngine(layout)
         applyKeyboardPage()
@@ -395,7 +419,6 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
         val land = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
         kb.setMetrics(if (land) prefs.keyHeightLand else prefs.keyHeight, prefs.keyGap, prefs.keyboardWidth, prefs.keyboardAlign)
         kb.setBias(prefs.calibBias(land)); kb.setTouchSigma(prefs.calibSigma)
-        kb.setBehavior(prefs.longPressSymbols, prefs.longPressMs, prefs.swipe && field == Field.TEXT && !currentLayout().pinyin, prefs.spaceCursor, prefs.keyHints, prefs.keyPreview)
         bar?.setButtons(prefs.barButtons)
         bar?.setQuickTool(Tool.from(prefs.quickTool)); bar?.setBadge(clipBadge && Tool.from(prefs.quickTool) == Tool.CLIPBOARD)
         clipboardPanel?.setImagesEnabled(prefs.clipboardImages)
@@ -410,6 +433,7 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
     private fun applyKeyboardPage() {
         val kb = keyboard ?: return
         val layout = currentLayout()
+        kb.setBehavior(prefs.longPressSymbols, prefs.longPressMs, prefs.swipe && field == Field.TEXT && !layout.pinyin, prefs.spaceCursor, prefs.keyHints, prefs.keyPreview)
         val several = activeLayouts().size > 1
         // The globe can be hidden to give the space bar its room; then holding the space bar changes language.
         // shouldOfferSwitchingToNextInputMethod is from Android 9; on 8.x only our own languages can be switched.
@@ -682,7 +706,7 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
             val found = EmojiData.drawable(emojiIndex().search(wanted, 40))
             if (found.isNotEmpty()) { latest = null; b.setSlots(found.map { Slot(it, emoji = true) }); return }
         }
-        if (eng == null || !predictionOn) { b.setSlots(listOf(null, null, null)); return }
+        if (eng == null || !predictionOn) { suggestSeq++; latest = null; b.setSlots(listOf(null, null, null)); return }
         val typed = composing.toString()
         val seq = ++suggestSeq
         val opts = options()
