@@ -54,4 +54,19 @@ class PinyinQualityTest {
         println("wojintianhengaox → $c")
         assertTrue(c.text, c.text.startsWith("我今天很高"))
     }
+
+    @Test fun separatorsFilterCompletionsBeforeRankingAndCaching() {
+        val rows = buildString {
+            repeat(45) { append("先$it\txian\t1000\n") }
+            append("西安\txi'an\t10\n")
+        }
+        val e = PinyinEngine(PinyinDictionary.parse(rows.reader().buffered()))
+        assertTrue(e.candidates("xia").any { it.text == "先0" })
+        for (input in listOf("xi'a", "xi'")) {
+            val results = e.candidates(input)
+            assertTrue(results.any { it.text == "西安" && it.consumed == input.length })
+            assertTrue(results.none { it.text.startsWith("先") })
+        }
+        assertTrue(e.candidates("xia").any { it.text == "先0" })
+    }
 }

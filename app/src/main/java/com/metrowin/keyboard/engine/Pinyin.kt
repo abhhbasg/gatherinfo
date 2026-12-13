@@ -437,9 +437,11 @@ class PinyinEngine(
     }
 
     /** The commonest words whose reading begins with [prefix] and goes on, at most one more syllable or so. */
-    private fun topStartingWith(prefix: String, n: Int): List<Int> = synchronized(prefixMemo) {
-        prefixMemo.getOrPut("$prefix/$n") {
-            dict.startingWith(prefix).filter { dict.key(it).length > prefix.length && dict.key(it).length <= prefix.length + 6 }
+    private fun topStartingWith(prefix: String, n: Int, required: Int): List<Int> = synchronized(prefixMemo) {
+        prefixMemo.getOrPut("$prefix/$n/$required") {
+            dict.startingWith(prefix).filter {
+                dict.mark(it) and required == required && dict.key(it).length in (prefix.length + 1)..(prefix.length + 6)
+            }
                 .sortedByDescending { dict.freq(it) }.take(n)
         }
     }
@@ -478,8 +480,7 @@ class PinyinEngine(
             }
             // The last letters as the beginning of a word.
             if (n - i in 1..6 && !cuts.sliceArray(i + 1 until n).any { it }) {
-                for (k in topStartingWith(t.substring(i), 3)) {
-                    if (!agrees(dict.mark(k), i, n - i, cuts)) continue
+                for (k in topStartingWith(t.substring(i), 3, if (cuts[n]) 1 shl (n - i) else 0)) {
                     for (p in kept) ends += Path(p.text + dict.word(k), if (p.spelled.isEmpty()) dict.spelled(k) else p.spelled + "'" + dict.spelled(k),
                         dict.word(k).last(), p.words + 1, p.score + score(dict.freq(k), 0) - dict.lnTotal + pairBonus(p.last, dict.word(k)[0]) - TAIL_PENALTY)
                 }
@@ -526,11 +527,13 @@ class PinyinEngine(
 
         // Words that begin with what was typed.
         val longer = ArrayList<Hit>()
-        for (i in topStartingWith(t, if (whole.isEmpty()) 40 else 12)) {
-            if (!agrees(dict.mark(i), 0, n, cuts)) continue
+        // A trailing apostrophe also starts a new syllable when the word extends beyond the input.
+        var required = 0
+        for (p in 1..minOf(n, 30)) if (cuts[p]) required = required or (1 shl p)
+        for (i in topStartingWith(t, if (whole.isEmpty()) 40 else 12, required)) {
             longer += Hit(dict.word(i), dict.key(i), dict.mark(i), score(dict.freq(i), user.count(dict.key(i), dict.word(i), dict.mark(i))))
         }
-        for (e in user.startingWith(t)) if (agrees(e.mark, 0, n, cuts)) longer += Hit(e.word, e.spelled.replace("'", ""), e.mark, score(USER_FREQ, e.count))
+        for (e in user.startingWith(t)) if (e.mark and required == required) longer += Hit(e.word, e.spelled.replace("'", ""), e.mark, score(USER_FREQ, e.count))
         longer.sortByDescending { it.score }
         for (h in longer.take(if (whole.isEmpty()) 30 else 8)) add(h.word, h.spelled, n)
 
