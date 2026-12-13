@@ -471,7 +471,8 @@ class KeyboardView(context: Context) : View(context) {
 
     private fun move(id: Int, x: Float, y: Float) {
         val p = pointers[id] ?: return
-        p.path += SwipePoint(x, y)
+        if (p.longFired && p.popupKey == null) return
+        if (swipeEnabled && p.startKey.type == KeyType.CHAR) p.path += SwipePoint(x, y)
         val start = p.startKey
 
         if (p.popupKey != null) {
@@ -531,7 +532,8 @@ class KeyboardView(context: Context) : View(context) {
                 p.startKey.type == KeyType.BACKSPACE -> {}
                 else -> {
                     val k = p.key ?: keyAt(x, y)
-                    if (k != null) {
+                    // A slide from an adjacent key must never change languages.
+                    if (k != null && (k.type != KeyType.LANGUAGE || (k === p.startKey && keyAt(x, y) === k))) {
                         page?.let { Calibrator.current?.tap(p.downX, p.downY, it.keys, width, height, k, if (k.type == KeyType.CHAR) k.label else "") }
                         if (k.type == KeyType.CHAR) {
                             if (k.label.length == 1 && k.label[0].isLetter()) listener?.onTouch(touchLikelihood(p.downX, p.downY))

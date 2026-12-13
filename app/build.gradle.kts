@@ -64,6 +64,8 @@ android {
             isReturnDefaultValues = true
             // Robolectric needs the merged resources and assets to run the keyboard.
             isIncludeAndroidResources = true
+            // Robolectric loads the keyboard and the full Pinyin dictionary in the test JVM.
+            all { it.maxHeapSize = "2g" }
         }
     }
     lint { abortOnError = true }

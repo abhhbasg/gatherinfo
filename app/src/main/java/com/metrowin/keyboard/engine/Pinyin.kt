@@ -54,8 +54,8 @@ class PinyinDictionary private constructor(
     /** The entries whose reading starts with [prefix] (the exact ones included). */
     fun startingWith(prefix: String): IntRange {
         val from = lowerBound(prefix)
-        var to = from
-        while (to < keys.size && keys[to].startsWith(prefix)) to++
+        // Dictionary keys contain only a-z, so '{' sorts immediately after all continuations.
+        val to = lowerBound(prefix + "{")
         return from until to
     }
 
@@ -95,13 +95,20 @@ class PinyinDictionary private constructor(
     private val fuzzy: Map<String, IntArray> by lazy {
         val m = HashMap<String, MutableList<Int>>(size)
         for (i in 0 until size) { val f = fuzzyKey(keys[i]); if (f != keys[i]) m.getOrPut(f) { ArrayList(2) } += i }
-        // A key that changes nothing is also a fuzzy key of the ones that change ("zi" for "zhi").
-        for (i in 0 until size) m[keys[i]]?.let { if (keys[i] == fuzzyKey(keys[i])) it += i }
         m.mapValues { it.value.toIntArray() }
     }
 
-    /** The entries whose reading sounds like [key] with the alike initials made the same. */
-    fun fuzzy(key: String): IntArray = fuzzy[fuzzyKey(key)] ?: NONE
+    /** The unchanged spelling is already indexed by exact(), even if no variant occurs in the dictionary. */
+    fun fuzzy(key: String): IntArray {
+        val normalized = fuzzyKey(key)
+        val variants = fuzzy[normalized] ?: NONE
+        if (normalized == key) return variants
+        val plain = exact(normalized)
+        if (plain.isEmpty()) return variants
+        return IntArray(variants.size + plain.last - plain.first + 1) { i ->
+            if (i < variants.size) variants[i] else plain.first + i - variants.size
+        }
+    }
 
     companion object {
         private val NONE = IntArray(0)
@@ -220,6 +227,19 @@ class PinyinUser {
 
     private val byKey = HashMap<String, MutableList<Entry>>()
     private val follows = HashMap<String, HashMap<String, Int>>()
+    private val byInitials = HashMap<String, MutableList<Entry>>()
+
+    private fun indexInitials(entry: Entry) {
+        if (entry.mark == 0) return
+        val initials = buildString {
+            for (i in entry.spelled.indices) if (i == 0 || entry.spelled[i - 1] == '\'') append(entry.spelled[i])
+        }
+        if (initials.length in 2..6) byInitials.getOrPut(initials) { ArrayList(1) } += entry
+    }
+
+    fun abbreviated(letters: String): List<Entry> = synchronized(this) {
+        byInitials[letters]?.sortedByDescending { it.count }?.take(4) ?: emptyList()
+    }
     @Volatile var dirty = false
         private set
 
@@ -238,7 +258,7 @@ class PinyinUser {
         synchronized(this) {
             val list = byKey.getOrPut(spelled.replace("'", "")) { ArrayList(1) }
             val e = list.firstOrNull { it.word == word && it.spelled == spelled }
-            if (e != null) e.count = minOf(e.count + 1, MAX_COUNT) else list += Entry(word, spelled, 1)
+            if (e != null) e.count = minOf(e.count + 1, MAX_COUNT) else list += Entry(word, spelled, 1).also(::indexInitials)
             dirty = true
         }
     }
@@ -258,7 +278,7 @@ class PinyinUser {
         follows[before]?.entries?.sortedByDescending { it.value }?.map { it.key } ?: emptyList()
     }
 
-    fun clear() = synchronized(this) { byKey.clear(); follows.clear(); dirty = true }
+    fun clear() = synchronized(this) { byKey.clear(); byInitials.clear(); follows.clear(); dirty = true }
 
     fun read(reader: BufferedReader) = synchronized(this) {
         reader.forEachLine { line ->
@@ -270,7 +290,7 @@ class PinyinUser {
             }
             val n = p.getOrNull(2)?.toIntOrNull() ?: return@forEachLine
             if (p[0].isEmpty() || PinyinDictionary.markOf(p[1]) < 0) return@forEachLine
-            byKey.getOrPut(p[1].replace("'", "")) { ArrayList(1) } += Entry(p[0], p[1], n.coerceIn(1, MAX_COUNT))
+            byKey.getOrPut(p[1].replace("'", "")) { ArrayList(1) } += Entry(p[0], p[1], n.coerceIn(1, MAX_COUNT)).also(::indexInitials)
         }
     }
 
@@ -424,7 +444,15 @@ class PinyinEngine(
             if (!agrees(e.mark, from, to - from, cuts) || out.any { it.word == e.word && it.mark == e.mark }) continue
             out += Hit(e.word, key, e.mark, score(USER_FREQ, e.count))
         }
+        // Collapsing zh/ch/sh changes letter offsets. Compare cuts in the normalized spelling.
+        val requiredCuts = if (fuzzy && (1 until key.length).any { cuts[from + it] }) {
+            (1 until key.length).filter { cuts[from + it] }.map { PinyinDictionary.fuzzyKey(key.take(it)).length }
+        } else emptyList()
         if (fuzzy) for (i in dict.fuzzy(key)) {
+            if (requiredCuts.isNotEmpty()) {
+                val mark = PinyinDictionary.markOf(PinyinDictionary.fuzzyKey(dict.spelled(i)))
+                if (requiredCuts.any { mark and (1 shl it) == 0 }) continue
+            }
             if (dict.key(i) == key || out.any { it.word == dict.word(i) }) continue
             out += Hit(dict.word(i), dict.key(i), dict.mark(i), score(dict.freq(i), user.count(dict.key(i), dict.word(i), dict.mark(i))) - FUZZY_PENALTY)
         }
@@ -439,10 +467,18 @@ class PinyinEngine(
     /** The commonest words whose reading begins with [prefix] and goes on, at most one more syllable or so. */
     private fun topStartingWith(prefix: String, n: Int, required: Int): List<Int> = synchronized(prefixMemo) {
         prefixMemo.getOrPut("$prefix/$n/$required") {
-            dict.startingWith(prefix).filter {
-                dict.mark(it) and required == required && dict.key(it).length in (prefix.length + 1)..(prefix.length + 6)
+            // Keep only n entries, with the weakest at the head. Preserve dictionary order on ties.
+            val order = compareBy<Int> { dict.freq(it) }.thenByDescending { it }
+            val top = java.util.PriorityQueue(n, order)
+            for (i in dict.startingWith(prefix)) {
+                if (dict.mark(i) and required != required || dict.key(i).length !in (prefix.length + 1)..(prefix.length + 6)) continue
+                if (top.size == n) {
+                    if (dict.freq(i) <= dict.freq(top.element())) continue
+                    top.poll()
+                }
+                top.add(i)
             }
-                .sortedByDescending { dict.freq(it) }.take(n)
+            top.sortedWith(order.reversed())
         }
     }
 
@@ -493,7 +529,7 @@ class PinyinEngine(
     }
 
     fun candidates(input: String, limit: Int = 100): List<PinyinCandidate> {
-        if (!ready) return emptyList()
+        if (!ready || limit <= 0) return emptyList()
         // The letters, where the user split them, and how much of the input each count of letters stands for.
         val sb = StringBuilder(input.length)
         val cuts = BooleanArray(input.length + 2)
@@ -525,6 +561,12 @@ class PinyinEngine(
         read.getOrNull(1)?.let { (p, end) -> if (end == n && p.words >= 2 && best != null && best.first.score - p.score < 3.0) add(p.text, p.spelled, end) }
         if (!sentenceFirst && best != null && best.first.words >= 2 && best.second == n) add(best.first.text, best.first.spelled, n)
 
+        if (out.size >= limit) return out
+
+        // Learned abbreviations precede generic completions, but never an exact reading.
+        val abbreviating = n in 2..6 && cuts.none { it }
+        if (abbreviating) for (entry in user.abbreviated(t)) add(entry.word, entry.spelled, n)
+
         // Words that begin with what was typed.
         val longer = ArrayList<Hit>()
         // A trailing apostrophe also starts a new syllable when the word extends beyond the input.
@@ -538,7 +580,7 @@ class PinyinEngine(
         for (h in longer.take(if (whole.isEmpty()) 30 else 8)) add(h.word, h.spelled, n)
 
         // Words whose syllables begin with these letters.
-        if (n in 2..6 && cuts.none { it }) {
+        if (abbreviating) {
             dict.byInitials(t).sortedByDescending { dict.freq(it) }.take(12).forEach { add(dict.word(it), dict.spelled(it), n) }
         }
 
@@ -555,7 +597,7 @@ class PinyinEngine(
      * (中国 → 人, 人民) and the characters that commonly follow its last one.
      */
     fun associations(before: String, limit: Int = 24): List<String> {
-        if (!ready || before.isEmpty()) return emptyList()
+        if (!ready || before.isEmpty() || limit <= 0) return emptyList()
         val out = LinkedHashSet<String>()
         user.followers(before).take(8).forEach { out += it }
         val tail = before.takeLast(4)

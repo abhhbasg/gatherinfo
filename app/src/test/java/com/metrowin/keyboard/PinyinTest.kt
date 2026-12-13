@@ -2,6 +2,7 @@ package com.metrowin.keyboard
 
 import android.os.Looper
 import android.text.InputType
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
@@ -346,6 +347,39 @@ class PinyinTest {
         kb.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
         kb.layout(0, 0, 1080, kb.measuredHeight)
         return kb
+    }
+
+    @Test fun slidingOntoTheLanguageKeyDoesNotSwitch() {
+        val page = KeyboardBuilder.letters(app.layouts.get("zh")!!, false, true, true)
+        val kb = laidOut(page)
+        kb.listener = ime
+        val language = page.keys.first { it.type == KeyType.LANGUAGE }
+        val symbols = page.keys.first { it.type == KeyType.SYMBOLS }
+        fun touch(action: Int, key: Key) {
+            val event = MotionEvent.obtain(0L, 10L, action, key.centerX, key.centerY, 0)
+            kb.onTouchEvent(event)
+            event.recycle()
+        }
+        touch(MotionEvent.ACTION_DOWN, symbols)
+        touch(MotionEvent.ACTION_MOVE, language)
+        touch(MotionEvent.ACTION_UP, language)
+        assertEquals("zh", ime.currentLayout().id)
+        touch(MotionEvent.ACTION_DOWN, language)
+        touch(MotionEvent.ACTION_UP, language)
+        assertEquals("en", ime.currentLayout().id)
+    }
+
+    @Test fun staleCandidateCannotCommitAfterAnotherKeystroke() {
+        type("nihao")
+        val old = ime.suggestionBar!!.slotsForTest().filterNotNull().first()
+        val jobs = mutableListOf<Runnable>()
+        ime.worker = java.util.concurrent.Executor { jobs.add(it) }
+        type("ma")
+        ime.onSlot(old)
+        assertEquals("nihaoma", text)
+        jobs.toList().forEach { it.run() }
+        idle()
+        assertEquals("你好吗", offered().first().text)
     }
 
     @Test fun everyLetterKeyIsAsWideAndTheSecondRowIsSetIn() {

@@ -248,6 +248,9 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
         super.onStartInput(attribute, restarting)
         composing.clear(); latest = null; lastCorrection = null; autoSpace = false; lastSwipe = null
         pinyinPicks.clear(); pinyinCandidates = emptyList(); pinyinLast = null
+        suggestSeq++
+        associations = emptyList(); pinyinFor = ""
+        lastSpaceTime = 0L
         if (!restarting) fieldLanguage = null
         classify(attribute)
     }
@@ -317,6 +320,9 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
     private val contextRefresh = Runnable { refreshContext(); updateSuggestions() }
 
     private fun finishComposingQuietly() {
+        main.removeCallbacks(contextRefresh)
+        suggestSeq++
+        pinyinFor = ""; associations = emptyList(); pinyinLast = null
         if (composing.isNotEmpty()) { composing.clear(); currentInputConnection?.finishComposingText() }
         pinyinPicks.clear(); pinyinCandidates = emptyList()
     }
@@ -769,7 +775,10 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
             pinyinCandidates.firstOrNull { it.text == slot.text }?.let { pickPinyin(ic, it) }
             return
         }
-        if (pinyinOn() && slot.text in associations) { pickAssociation(ic, slot.text); return }
+        if (pinyinOn()) {
+            if (slot.text in associations) pickAssociation(ic, slot.text)
+            return
+        }
         val swipe = lastSwipe
         if (swipe != null && !slot.literal) {
             // Replace the word just drawn with another reading of the same swipe.
@@ -847,6 +856,7 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
         val seq = ++suggestSeq
         latest = null
         if (eng == null) { pinyinCandidates = emptyList(); pinyinFor = ""; b.setSlots(listOf(null, null, null)); return }
+        associations = emptyList()
         if (typed.isEmpty()) {
             pinyinCandidates = emptyList(); pinyinFor = ""
             // After a choice: what usually comes next.
@@ -886,7 +896,7 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
         var rest = composing.toString()
         var turns = 0
         while (rest.isNotEmpty() && turns++ < PINYIN_MAX) {
-            val c = (if (rest == pinyinFor) pinyinCandidates else pinyinCandidatesFor(rest, 1)).firstOrNull() ?: break
+            val c = (if (rest == pinyinFor && pinyinCandidates.isNotEmpty()) pinyinCandidates else pinyinCandidatesFor(rest, 1)).firstOrNull() ?: break
             out.append(c.text)
             pinyinPicks += c
             rest = rest.substring(minOf(c.consumed, rest.length))
@@ -900,6 +910,8 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
     }
 
     private fun pickPinyin(ic: android.view.inputmethod.InputConnection, c: PinyinCandidate) {
+        // The bar or expanded panel may still show a result from before the last keystroke.
+        if (!pinyinOn() || pinyinFor != composing.toString() || composing.isEmpty()) return
         lastEdit = SystemClock.uptimeMillis()
         val rest = composing.substring(minOf(c.consumed, composing.length))
         composing.setLength(0)
@@ -942,7 +954,7 @@ open class MetroWinIME : InputMethodService(), KeyboardListener, SuggestionBar.L
     }
 
     override fun onExpand() {
-        if (!pinyinOn() || pinyinCandidates.isEmpty()) return
+        if (!pinyinOn() || pinyinCandidates.isEmpty() || pinyinFor != composing.toString()) return
         showPanel(Panel.CANDIDATES)
         candidatePanel?.show(pinyinCandidates.map { it.text })
     }

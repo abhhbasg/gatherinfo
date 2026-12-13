@@ -69,4 +69,34 @@ class PinyinQualityTest {
         }
         assertTrue(e.candidates("xia").any { it.text == "先0" })
     }
+
+    @Test fun fuzzyReadingsRespectExplicitSyllablesInBothDirections() {
+        val rows = "中国\tzhong'guo\t1000\n字\tzi\t200\n"
+        val e = PinyinEngine(PinyinDictionary.parse(rows.reader().buffered())).apply { fuzzy = true }
+        assertTrue(e.candidates("zong'guo").any { it.text == "中国" })
+        assertTrue(e.candidates("zo'ngguo").none { it.text == "中国" })
+        assertTrue(e.candidates("zhi").any { it.text == "字" })
+    }
+
+    @Test fun boundedPrefixRankingKeepsFrequencyAndStableTies() {
+        val rows = (0 until 100).map { i -> Triple("词$i", "b" + ('a' + i / 10) + ('a' + i % 10), 1 + i % 13) }
+        val dict = PinyinDictionary.parse(rows.joinToString("\n") { (w, k, f) -> "$w\t$k\t$f" }.reader().buffered())
+        val expected = rows.sortedByDescending { it.third }.take(30).map { it.first }
+        val e = PinyinEngine(dict)
+        assertTrue(e.candidates("b").map { it.text } == expected)
+        assertTrue(e.candidates("b", 1).single().text == expected.first())
+    }
+
+    @Test fun personalInitialsSurviveReloadAndRespectClear() {
+        val dict = PinyinDictionary.parse("明\tming\t100".reader().buffered())
+        val e = PinyinEngine(dict)
+        e.user.learn("ming'tian'jian'ba", "明天见吧")
+        val saved = java.io.StringWriter().also { e.user.write(it) }.toString()
+        e.user.clear()
+        assertTrue(e.candidates("mtjb").none { it.text == "明天见吧" })
+        e.user.read(saved.reader().buffered())
+        val first = e.candidates("mtjb").first()
+        assertTrue(first.text == "明天见吧" && first.consumed == 4 && first.pinyin == "ming'tian'jian'ba")
+        assertTrue(e.candidates("mt'jb").none { it.text == "明天见吧" })
+    }
 }
